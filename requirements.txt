@@ -1,0 +1,11 @@
+# Shadow-Generation CNN — Training & Inference Pipeline
+# Tested on Python 3.11 (macOS) and 3.12 (Linux). Install: pip install -r requirements.txt
+
+# --- Core training/inference ---
+torch==2.11.0
+segmentation-models-pytorch==0.5.0
+timm==1.0.22                 # required for timm-* encoders (e.g. mobilenetv3)
+numpy==1.26.4
+pillow==12.1.1
+wandb>=0.17                  # experiment tracking (per-epoch loss/LR + sample grids); optional, only needed with --wandb
+

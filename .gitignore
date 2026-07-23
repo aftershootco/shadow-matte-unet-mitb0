@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+arch_sweep_outputs/
+wandb/
+*.png
+!checkpoints/*.png
