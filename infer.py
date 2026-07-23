@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """
-infer_arch.py
-=============
-Inference for arch_sweep.py models (MatteWrap(smp.<decoder>) trained at native
-512). Loads a checkpoint, runs each image (composited on white, resized to the
-training scale), and saves the predicted shadow matte + a white-bg shadow
-composite.
+infer.py
+========
+Inference for the train.py unet_mitb0 model (trained at native 512). Loads a
+checkpoint, runs each image (composited on white, resized to the training
+scale), and saves the predicted shadow matte + a white-bg shadow composite.
 
 Usage:
-    python3 infer_arch.py --input inference_images \
-        --ckpt arch_sweep_outputs/unet_mitb0/best.pth \
-        --decoder Unet --encoder mit_b0 --out_dir infer_arch_unet_mitb0
+    python3 infer.py --input inference_images \
+        --ckpt checkpoints/unet_mitb0_gray1ch_best.pth --out_dir infer_out
 """
 
 import argparse
@@ -21,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from arch_sweep import build_model
+from train import build_model
 
 Image.MAX_IMAGE_PIXELS = None
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -70,20 +68,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--input",   required=True)
     ap.add_argument("--ckpt",    required=True)
-    ap.add_argument("--decoder", default="Unet")
-    ap.add_argument("--encoder", default="mit_b0")
-    ap.add_argument("--out_dir", default="infer_arch_out")
+    ap.add_argument("--out_dir", default="infer_out")
     ap.add_argument("--infer_size", type=int, default=512)
-    ap.add_argument("--in_channels", type=int, default=3, help="1 = grayscale-input model")
+    ap.add_argument("--in_channels", type=int, default=1, help="1 = grayscale-input model, 3 = RGB")
     args = ap.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device  : {device}")
 
-    model = build_model(args.decoder, args.encoder, in_channels=args.in_channels).to(device).eval()
+    model = build_model(in_channels=args.in_channels).to(device).eval()
     model.load_state_dict(torch.load(args.ckpt, map_location=device, weights_only=True))
     n = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"Model   : {args.decoder} + {args.encoder}  ({n:.2f}M)  ← {args.ckpt}")
+    print(f"Model   : unet_mitb0  ({n:.2f}M)  ← {args.ckpt}")
 
     out = Path(args.out_dir)
     (out / "mask").mkdir(parents=True, exist_ok=True)

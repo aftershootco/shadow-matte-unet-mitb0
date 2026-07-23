@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-arch_sweep.py
-=============
-Architecture sweep for soft shadow-matte prediction, all encoders/decoders
-capped < 7M parameters. Trains each architecture on the same data with the
-same proven matting loss (L1 + gradient + Laplacian) so results are directly
-comparable. One best.pth + log.csv + sample grids per architecture, plus a
-final leaderboard.
+train.py
+========
+Training for the finalized soft shadow-matte model: Unet decoder + mit_b0
+encoder (unet_mitb0, 5.55M params) — picked as the winner after an
+architecture sweep across Unet/FPN/DeepLabV3+/UNet++ x mit_b0/efficientnet-b0/
+mobilenetv3-small. This script trains that one architecture only.
 
 Loss (shadow-matting recipe — NO geometry/centroid/IoU terms, which collapse
 the prediction into a solid silhouette "blob"):
@@ -17,7 +16,8 @@ the prediction into a solid silhouette "blob"):
 Metric: quality = fg_mae + grad_mae   (lower = better)
 
 Usage:
-    python3 arch_sweep.py --data_dir 27k_combined_dataset --epochs 60
+    python3 train.py --data_dir 27k_combined_dataset --epochs 120 \
+        --in_channels 1 --encoder_weights imagenet
 """
 
 import argparse
@@ -41,16 +41,10 @@ import segmentation_models_pytorch as smp
 from dataset import ShadowBlendingDataset
 
 
-# ── Architectures (all < 7M params) ────────────────────────────────────────────
-# (tag, decoder_class, encoder_name)
-ARCHITECTURES = [
-    ("unet_mitb0",       "Unet",          "mit_b0"),           # 5.55M  baseline
-    ("unet_effb0",       "Unet",          "efficientnet-b0"),  # 6.25M  CNN encoder
-    ("fpn_mitb0",        "FPN",           "mit_b0"),           # 5.08M  pyramid fusion
-    ("deeplabv3p_effb0", "DeepLabV3Plus", "efficientnet-b0"),  # 4.91M  ASPP big RF
-    ("unetpp_effb0",     "UnetPlusPlus",  "efficientnet-b0"),  # 6.57M  dense skips
-    ("unet_mnv3s",       "Unet",          "timm-mobilenetv3_small_100"),  # 3.59M  tiny mobile
-]
+# ── Finalized architecture ───────────────────────────────────────────────────
+TAG     = "unet_mitb0"
+DECODER = "Unet"
+ENCODER = "mit_b0"
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -65,8 +59,8 @@ def yellow(t): return f"\033[93m{t}\033[0m"
 def bold(t):   return f"\033[1m{t}\033[0m"
 
 
-def build_model(decoder: str, encoder: str, in_channels: int = 3, encoder_weights=None) -> nn.Module:
-    net = getattr(smp, decoder)(encoder, encoder_weights=encoder_weights,
+def build_model(in_channels: int = 3, encoder_weights=None) -> nn.Module:
+    net = getattr(smp, DECODER)(ENCODER, encoder_weights=encoder_weights,
                                 in_channels=in_channels, classes=1)
 
     class MatteWrap(nn.Module):
@@ -151,26 +145,25 @@ def save_grid(model, batch, device, path, n=4):
     return path
 
 
-# ── Train one architecture ───────────────────────────────────────────────────
+# ── Train ─────────────────────────────────────────────────────────────────────
 
-def train_one(tag, decoder, encoder, train_loader, val_loader, fixed_batch, device, args):
-    out_dir = os.path.join(args.out_dir, tag)
+def train(train_loader, val_loader, fixed_batch, device, args):
+    out_dir = args.out_dir
     os.makedirs(out_dir, exist_ok=True)
     history_path = os.path.join(out_dir, "history.json")
     if os.path.exists(history_path):
         with open(history_path) as f:
-            print(f"\n  ↩  {tag} — already done, skipping.")
+            print(f"\n  ↩  {TAG} — already done, skipping.")
             return json.load(f)
 
     set_seed(args.seed)
-    model = build_model(decoder, encoder,
-                        in_channels=args.in_channels,
+    model = build_model(in_channels=args.in_channels,
                         encoder_weights=args.encoder_weights).to(device)
     model = model.to(memory_format=torch.channels_last)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
 
     print(f"\n{'='*70}")
-    print(f"▶  {bold(tag)}   {decoder} + {encoder}   {green(f'{n_params:.2f}M params')}")
+    print(f"▶  {bold(TAG)}   {DECODER} + {ENCODER}   {green(f'{n_params:.2f}M params')}")
     print(f"{'='*70}")
 
     ckpt_path = os.path.join(out_dir, "best.pth")
@@ -189,12 +182,12 @@ def train_one(tag, decoder, encoder, train_loader, val_loader, fixed_batch, devi
         wandb_run = wandb.init(
             project=args.wandb_project,
             entity=args.wandb_entity,
-            name=tag,
+            name=TAG,
             reinit=True,
             config={
-                "tag":          tag,
-                "decoder":      decoder,
-                "encoder":      encoder,
+                "tag":          TAG,
+                "decoder":      DECODER,
+                "encoder":      ENCODER,
                 "params_M":     round(n_params, 3),
                 "input_res":    args.img_size,
                 "epochs":       args.epochs,
@@ -215,7 +208,7 @@ def train_one(tag, decoder, encoder, train_loader, val_loader, fixed_batch, devi
 
     for ep in range(1, args.epochs + 1):
         model.train(); running = 0.0
-        bar = tqdm(train_loader, desc=f"Ep {ep:02d}/{args.epochs} [{tag}]", leave=False)
+        bar = tqdm(train_loader, desc=f"Ep {ep:02d}/{args.epochs} [{TAG}]", leave=False)
         for inp, mask in bar:
             inp = inp.to(device, memory_format=torch.channels_last, non_blocking=True)
             mask = mask.to(device, non_blocking=True)
@@ -238,9 +231,10 @@ def train_one(tag, decoder, encoder, train_loader, val_loader, fixed_batch, devi
                                     round(m["fg_mae"], 5), round(m["grad_mae"], 5),
                                     round(q, 5), round(lr, 8)])
         history.append({"epoch": ep, "train_loss": train_loss, **m, "quality": q})
+        val_mae, fg_mae, grad_mae = m["val_mae"], m["fg_mae"], m["grad_mae"]
         print(f"  Ep {ep:02d}  train={blue(f'{train_loss:.4f}')}  "
-              f"val_mae={blue(f'{m['val_mae']:.4f}')}  fg={yellow(f'{m['fg_mae']:.4f}')}  "
-              f"grad={yellow(f'{m['grad_mae']:.4f}')}  Q={green(f'{q:.4f}')}")
+              f"val_mae={blue(f'{val_mae:.4f}')}  fg={yellow(f'{fg_mae:.4f}')}  "
+              f"grad={yellow(f'{grad_mae:.4f}')}  Q={green(f'{q:.4f}')}")
 
         sample_path = None
         if args.sample_every and (ep % args.sample_every == 0 or ep == args.epochs):
@@ -272,7 +266,7 @@ def train_one(tag, decoder, encoder, train_loader, val_loader, fixed_batch, devi
 
     train_time = time.perf_counter() - t0
     result = {
-        "tag": tag, "decoder": decoder, "encoder": encoder,
+        "tag": TAG, "decoder": DECODER, "encoder": ENCODER,
         "params_M": round(n_params, 3),
         "best_quality": round(best_q, 5),
         "best_metrics": {k: round(v, 5) for k, v in best_metrics.items()},
@@ -302,55 +296,22 @@ def train_one(tag, decoder, encoder, train_loader, val_loader, fixed_batch, devi
     return result
 
 
-def _log_leaderboard_wandb(results, args):
-    import wandb
-    run = wandb.init(
-        project=args.wandb_project,
-        entity=args.wandb_entity,
-        name="leaderboard",
-        reinit=True,
-        config={"num_architectures": len(results)},
-    )
-    cols = ["rank", "tag", "decoder", "encoder", "params_M",
-            "best_quality", "fg_mae", "grad_mae", "val_mae", "sec_per_epoch"]
-    table = wandb.Table(columns=cols)
-    ranked = sorted(results, key=lambda r: r["best_quality"])
-    for i, r in enumerate(ranked, 1):
-        bm = r["best_metrics"]
-        table.add_data(
-            i, r["tag"], r["decoder"], r["encoder"], r["params_M"],
-            r["best_quality"], bm["fg_mae"], bm["grad_mae"], bm["val_mae"],
-            r["sec_per_epoch"],
-        )
-    run.log({"leaderboard": table})
-    best = ranked[0]
-    run.summary.update({
-        "winner_tag":     best["tag"],
-        "winner_quality": best["best_quality"],
-        "winner_params":  best["params_M"],
-    })
-    run.finish()
-
-
-def print_leaderboard(results):
-    ranked = sorted(results, key=lambda r: r["best_quality"])
-    print(f"\n{'='*78}")
-    print(f"  {bold('ARCHITECTURE LEADERBOARD  (lower quality = better)')}")
-    print(f"{'='*78}")
-    print(f"  {'#':>2}  {'tag':<20} {'params':>8} {'Q':>9} {'fg_mae':>9} {'grad_mae':>10} {'s/ep':>7}")
-    print(f"  {'-'*2}  {'-'*20} {'-'*8} {'-'*9} {'-'*9} {'-'*10} {'-'*7}")
-    for i, r in enumerate(ranked, 1):
-        bm = r["best_metrics"]; marker = green(" ◄ BEST") if i == 1 else ""
-        print(f"  {i:>2}  {r['tag']:<20} {r['params_M']:>7.2f}M {r['best_quality']:>9.5f} "
-              f"{bm['fg_mae']:>9.5f} {bm['grad_mae']:>10.5f} {r['sec_per_epoch']:>7.1f}{marker}")
-    print(f"{'='*78}\n")
+def print_summary(result):
+    bm = result["best_metrics"]
+    print(f"\n{'='*60}")
+    print(f"  {bold(TAG)}   {result['params_M']:.2f}M params")
+    best_quality = result["best_quality"]
+    print(f"  best_quality={green(f'{best_quality:.5f}')}  "
+          f"fg_mae={bm['fg_mae']:.5f}  grad_mae={bm['grad_mae']:.5f}  val_mae={bm['val_mae']:.5f}")
+    print(f"  {result['sec_per_epoch']:.1f} s/epoch, {result['train_time_s']:.1f} s total")
+    print(f"{'='*60}\n")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data_dir",     required=True)
-    ap.add_argument("--out_dir",      default="arch_sweep_outputs")
-    ap.add_argument("--epochs",       type=int, default=60)
+    ap.add_argument("--out_dir",      default="training_output")
+    ap.add_argument("--epochs",       type=int, default=120)
     ap.add_argument("--batch_size",   type=int, default=32)
     ap.add_argument("--lr",           type=float, default=2e-4)
     ap.add_argument("--img_size",     type=int, default=512)
@@ -361,13 +322,11 @@ def main():
     ap.add_argument("--seed",         type=int, default=42)
     ap.add_argument("--edge_w",       type=float, default=0.5)
     ap.add_argument("--lap_w",        type=float, default=0.1)
-    ap.add_argument("--in_channels",  type=int, default=3, help="1 = grayscale input, 3 = RGB")
-    ap.add_argument("--encoder_weights", default=None,
+    ap.add_argument("--in_channels",  type=int, default=1, help="1 = grayscale input, 3 = RGB")
+    ap.add_argument("--encoder_weights", default="imagenet",
                     help='None (from scratch) or "imagenet" for pretrained encoder')
-    ap.add_argument("--only", default=None,
-                    help="Comma-separated arch tags to run (default: all in ARCHITECTURES)")
     ap.add_argument("--wandb",         action="store_true")
-    ap.add_argument("--wandb_project", default="shadow_arch_sweep")
+    ap.add_argument("--wandb_project", default="shadow_matte_unet_mitb0")
     ap.add_argument("--wandb_entity",  default=None)
     args = ap.parse_args()
 
@@ -393,37 +352,8 @@ def main():
                             persistent_workers=args.num_workers > 0)
     fixed_batch = next(iter(val_loader))
 
-    archs = ARCHITECTURES
-    if args.only:
-        wanted = {t.strip() for t in args.only.split(",")}
-        archs = [a for a in ARCHITECTURES if a[0] in wanted]
-        if not archs:
-            raise SystemExit(f"--only '{args.only}' matched no architectures.")
-        print(f"Running only: {[a[0] for a in archs]}")
-
-    results = []
-    for tag, dec, enc in archs:
-        results.append(train_one(tag, dec, enc, train_loader, val_loader, fixed_batch, device, args))
-
-    with open(os.path.join(args.out_dir, "results.json"), "w") as f:
-        json.dump(results, f, indent=2)
-    with open(os.path.join(args.out_dir, "summary.csv"), "w", newline="") as f:
-        wr = csv.writer(f)
-        wr.writerow(["tag", "decoder", "encoder", "params_M", "best_quality",
-                     "fg_mae", "grad_mae", "val_mae", "sec_per_epoch"])
-        for r in results:
-            bm = r["best_metrics"]
-            wr.writerow([r["tag"], r["decoder"], r["encoder"], r["params_M"],
-                         r["best_quality"], bm["fg_mae"], bm["grad_mae"],
-                         bm["val_mae"], r["sec_per_epoch"]])
-    print_leaderboard(results)
-
-    if args.wandb:
-        try:
-            _log_leaderboard_wandb(results, args)
-            print(f"W&B leaderboard → project: {args.wandb_project}\n")
-        except Exception as e:
-            print(f"  W&B leaderboard upload failed: {e}")
+    result = train(train_loader, val_loader, fixed_batch, device, args)
+    print_summary(result)
 
 
 if __name__ == "__main__":
