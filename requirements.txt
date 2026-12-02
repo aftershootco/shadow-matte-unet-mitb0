@@ -6,6 +6,6 @@ torch==2.11.0
 segmentation-models-pytorch==0.5.0
 timm==1.0.22                 # required for timm-* encoders (e.g. mobilenetv3)
 numpy==1.26.4
-pillow==12.1.1
+pillow==13.0.0
 wandb>=0.17                  # experiment tracking (per-epoch loss/LR + sample grids); optional, only needed with --wandb
 
